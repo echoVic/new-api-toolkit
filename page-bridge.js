@@ -113,6 +113,83 @@
     return ''
   }
 
+  // ===========================================================================
+  // 新版 New API 会话鉴权（v1.0.0-rc.*）
+  //
+  // 新版把 dashboard access token 只放在页面内存中，通过 HttpOnly 的
+  // new_api_refresh cookie 调用 /api/user/auth/refresh 换取。localStorage 里
+  // 已经没有可用的 token，所以这里按需换取并缓存 access token。
+  // ===========================================================================
+
+  const SESSION_HINT_COOKIE = 'new_api_has_session'
+  const ACCESS_TOKEN_REFRESH_MARGIN_MS = 60 * 1000
+
+  let newApiAccessToken = ''
+  let newApiAccessTokenExpiresAt = 0 // Unix 秒
+  let newApiAccessTokenRequest = null
+
+  function hasNewApiSessionHint() {
+    return document.cookie
+      .split(';')
+      .some((cookie) => cookie.trim().startsWith(`${SESSION_HINT_COOKIE}=`))
+  }
+
+  async function requestNewApiAccessToken() {
+    try {
+      const resp = await fetch('/api/user/auth/refresh', {
+        method: 'POST',
+        credentials: 'include',
+        cache: 'no-store',
+        headers: { 'Accept': 'application/json' },
+      })
+      if (!resp.ok) return ''
+      const result = await resp.json()
+      const data = result?.data || {}
+      if (!result?.success || !data.access_token) return ''
+      newApiAccessToken = data.access_token
+      newApiAccessTokenExpiresAt = Number(data.access_expires_at) || 0
+      return newApiAccessToken
+    } catch {
+      return ''
+    }
+  }
+
+  async function getNewApiAccessToken(forceRefresh = false) {
+    if (
+      !forceRefresh &&
+      newApiAccessToken &&
+      (!newApiAccessTokenExpiresAt || newApiAccessTokenExpiresAt * 1000 - Date.now() > ACCESS_TOKEN_REFRESH_MARGIN_MS)
+    ) {
+      return newApiAccessToken
+    }
+    if (!newApiAccessTokenRequest) {
+      newApiAccessTokenRequest = requestNewApiAccessToken().finally(() => {
+        newApiAccessTokenRequest = null
+      })
+    }
+    return newApiAccessTokenRequest
+  }
+
+  async function readFetchResult(resp) {
+    const responseHeaders = {}
+    resp.headers.forEach((value, key) => {
+      responseHeaders[key] = value
+    })
+
+    let body
+    const contentType = resp.headers.get('content-type') || ''
+    if (contentType.includes('application/json')) {
+      body = await resp.json()
+    } else {
+      body = await resp.text()
+    }
+
+    return {
+      body,
+      meta: { status: resp.status, statusText: resp.statusText, headers: responseHeaders },
+    }
+  }
+
   window.addEventListener('message', async (event) => {
     if (event.source !== window) return
 
@@ -150,13 +227,29 @@
         ...extraHeaders,
       }
 
+      const hasExplicitAuthorization = Object.keys(extraHeaders).some(
+        (key) => key.toLowerCase() === 'authorization'
+      )
+      let sameOrigin = false
+      try {
+        sameOrigin = new URL(url, window.location.href).origin === window.location.origin
+      } catch {}
+
+      // 新版 New API：用 HttpOnly 的 refresh cookie 换取短期 access token。
+      if (!hasExplicitAuthorization && sameOrigin && hasNewApiSessionHint()) {
+        const sessionToken = await getNewApiAccessToken()
+        if (sessionToken) {
+          headers['Authorization'] = `Bearer ${sessionToken}`
+        }
+      }
+
       // 自动注入 New-API-User
       if (userId && !headers['New-API-User']) {
         headers['New-API-User'] = userId
       }
 
       // 自动注入 Authorization（Bearer token）
-      if (accessToken && !headers['Authorization']) {
+      if (!hasExplicitAuthorization && accessToken && !headers['Authorization']) {
         headers['Authorization'] = accessToken
       }
 
@@ -175,30 +268,25 @@
         fetchOptions.body = typeof options.body === 'string' ? options.body : JSON.stringify(options.body)
       }
 
-      const resp = await fetch(url, fetchOptions)
+      let resp = await fetch(url, fetchOptions)
+      let result = await readFetchResult(resp)
 
-      const status = resp.status
-      const statusText = resp.statusText
-
-      // 收集响应头
-      const responseHeaders = {}
-      resp.headers.forEach((value, key) => {
-        responseHeaders[key] = value
-      })
-
-      let body
-      const contentType = resp.headers.get('content-type') || ''
-      if (contentType.includes('application/json')) {
-        body = await resp.json()
-      } else {
-        body = await resp.text()
+      // 会话提示 cookie 缺失，或 localStorage 里残留旧 token 时，首次请求
+      // 会返回 401。此时用 refresh cookie 换一个新 token，并重试一次。
+      if (resp.status === 401 && !hasExplicitAuthorization && sameOrigin) {
+        const freshToken = await getNewApiAccessToken(true)
+        if (freshToken) {
+          headers['Authorization'] = `Bearer ${freshToken}`
+          resp = await fetch(url, fetchOptions)
+          result = await readFetchResult(resp)
+        }
       }
 
       window.postMessage({
         type: 'NAPI_FETCH_RESPONSE',
         callbackId,
-        result: body,
-        meta: { status, statusText, headers: responseHeaders },
+        result: result.body,
+        meta: result.meta,
       }, '*')
     } catch (e) {
       window.postMessage({
